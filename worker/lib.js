@@ -1,34 +1,18 @@
 // Чистые функции бота: разбор времени, форматирование и текст сообщений.
 // Не зависят от Cloudflare API, поэтому покрываются обычными unit-тестами.
 
-export const START_TEXT =
-  "Привет! Я бот-напоминалка ⏰\n" +
-  "Я пришлю сообщение в этот чат в нужное время — нужно только попросить.\n\n" +
-  "📝 Как добавить напоминание\n" +
-  "Напиши /add, затем время и текст напоминания. Примеры:\n" +
-  "• /add 18:30 Позвонить маме — сегодня в 18:30 (если время прошло — завтра)\n" +
-  "• /add +15m Проверить сборку — через 15 минут\n" +
-  "• /add +1h30m Позвонить — через 1 час 30 минут\n" +
-  "• /add 28.12 09:00 Созвон — 28 декабря в 09:00\n" +
-  "• /add 31.12.2026 23:59 Салют — конкретная дата\n" +
-  "• /add 2026-12-31 23:59 Салют — дата в формате ГГГГ-ММ-ДД\n" +
-  "В относительном времени работают единицы d/д (дни), h/ч (часы), m/м (минуты), s/с (секунды), их можно комбинировать.\n\n" +
-  "📋 Как посмотреть напоминания\n" +
-  "/list — покажет список активных напоминаний с номерами.\n\n" +
-  "🗑 Как удалить\n" +
-  "• /del 3 — удалить напоминание №3 (номер смотри в /list)\n" +
-  "• /clear — удалить все свои напоминания в этом чате\n\n" +
-  "ℹ️ Полезно знать\n" +
-  "• /help — показать эту справку\n" +
-  "• Напоминания привязаны к чату: в группе каждый видит и удаляет только свои\n" +
-  "• Время вводится и показывается в твоём часовом поясе";
+import { helpText, t } from "./i18n.js";
 
+// Справочный текст по умолчанию (русский) — для обратной совместимости и тестов.
+export const START_TEXT = helpText("ru");
 export const HELP_TEXT = START_TEXT;
 
 export class ReminderParseError extends Error {
-  constructor(message) {
-    super(message);
+  /** @param {string} code ключ ошибки в i18n ("empty", "zero", "invalidDateTime", ...) */
+  constructor(code) {
+    super(code);
     this.name = "ReminderParseError";
+    this.code = code;
   }
 }
 
@@ -121,13 +105,6 @@ const ISO_DATE_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2})[:.](\d{2})\s+([\s\
 const DMY_DATE_RE = /^(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\s+(\d{1,2})[:.](\d{2})\s+([\s\S]+)$/;
 const TIME_ONLY_RE = /^(\d{1,2})[:.](\d{2})\s+([\s\S]+)$/;
 
-const GENERIC_PARSE_ERROR =
-  "Не понял время. Примеры:\n" +
-  "• /add 18:30 Позвонить маме\n" +
-  "• /add +15m Проверить сборку\n" +
-  "• /add 28.12 09:00 Созвон\n" +
-  "• /add 2026-12-31 23:59 Салют";
-
 /**
  * Разобрать аргументы /add.
  * @returns {{remindAtMs: number, text: string}}
@@ -135,7 +112,7 @@ const GENERIC_PARSE_ERROR =
 export function parseReminder(raw, nowMs, offsetMinutes) {
   const args = String(raw ?? "").trim();
   if (!args) {
-    throw new ReminderParseError("Пусто. Используй: /add 18:30 Позвонить маме");
+    throw new ReminderParseError("empty");
   }
 
   let match = RELATIVE_RE.exec(args);
@@ -147,7 +124,7 @@ export function parseReminder(raw, nowMs, offsetMinutes) {
     const delta =
       days * 86_400_000 + hours * 3_600_000 + minutes * 60_000 + seconds * 1_000;
     if (delta <= 0) {
-      throw new ReminderParseError("Время должно быть больше нуля, например: +10m");
+      throw new ReminderParseError("zero");
     }
     return { remindAtMs: nowMs + delta, text: match[5].trim() };
   }
@@ -158,11 +135,11 @@ export function parseReminder(raw, nowMs, offsetMinutes) {
   if (match) {
     const [year, month, day, hour, minute] = match.slice(1, 6).map(Number);
     if (!isValidLocalDate(year, month, day, hour, minute)) {
-      throw new ReminderParseError("Некорректная дата или время.");
+      throw new ReminderParseError("invalidDateTime");
     }
     const target = localToUtcMs(year, month, day, hour, minute, 0, offsetMinutes);
     if (target <= nowMs) {
-      throw new ReminderParseError("Это время уже прошло — укажи будущее.");
+      throw new ReminderParseError("inPast");
     }
     return { remindAtMs: target, text: match[6].trim() };
   }
@@ -179,25 +156,25 @@ export function parseReminder(raw, nowMs, offsetMinutes) {
     if (yearRaw) {
       const year = Number(yearRaw);
       if (!isValidLocalDate(year, month, day, hour, minute)) {
-        throw new ReminderParseError("Некорректная дата или время.");
+        throw new ReminderParseError("invalidDateTime");
       }
       const target = localToUtcMs(year, month, day, hour, minute, 0, offsetMinutes);
       if (target <= nowMs) {
-        throw new ReminderParseError("Это время уже прошло — укажи будущее.");
+        throw new ReminderParseError("inPast");
       }
       return { remindAtMs: target, text };
     }
 
     for (const year of [now.year, now.year + 1]) {
       if (!isValidLocalDate(year, month, day, hour, minute)) {
-        throw new ReminderParseError("Некорректная дата или время.");
+        throw new ReminderParseError("invalidDateTime");
       }
       const target = localToUtcMs(year, month, day, hour, minute, 0, offsetMinutes);
       if (target > nowMs) {
         return { remindAtMs: target, text };
       }
     }
-    throw new ReminderParseError("Не удалось подобрать дату.");
+    throw new ReminderParseError("dateNotFound");
   }
 
   match = TIME_ONLY_RE.exec(args);
@@ -206,7 +183,7 @@ export function parseReminder(raw, nowMs, offsetMinutes) {
     const minute = Number(match[2]);
     const text = match[3].trim();
     if (!isValidLocalDate(now.year, now.month, now.day, hour, minute)) {
-      throw new ReminderParseError("Некорректное время, формат: ЧЧ:ММ");
+      throw new ReminderParseError("invalidTime");
     }
     let target = localToUtcMs(now.year, now.month, now.day, hour, minute, 0, offsetMinutes);
     if (target <= nowMs) {
@@ -215,7 +192,7 @@ export function parseReminder(raw, nowMs, offsetMinutes) {
     return { remindAtMs: target, text };
   }
 
-  throw new ReminderParseError(GENERIC_PARSE_ERROR);
+  throw new ReminderParseError("generic");
 }
 
 /** Красивое представление даты в локальном времени: ДД.ММ.ГГГГ ЧЧ:ММ. */
@@ -224,12 +201,12 @@ export function formatDt(utcMs, offsetMinutes) {
   return `${pad2(p.day)}.${pad2(p.month)}.${String(p.year).padStart(4, "0")} ${pad2(p.hour)}:${pad2(p.minute)}`;
 }
 
-export function buildReminderMessage(reminder, offsetMinutes) {
-  return (
-    `⏰ Напоминание #${reminder.id}\n` +
-    `🕒 ${formatDt(reminder.remindAtMs, offsetMinutes)}\n\n` +
-    `${reminder.text}`
-  );
+export function buildReminderMessage(reminder, offsetMinutes, lang = "ru") {
+  return t(lang, "reminder", {
+    id: reminder.id,
+    dt: formatDt(reminder.remindAtMs, offsetMinutes),
+    text: reminder.text,
+  });
 }
 
 /** Разбивает длинный текст на сообщения не длиннее лимита Telegram. */

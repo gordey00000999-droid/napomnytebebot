@@ -5,7 +5,14 @@
 import { DurableObject } from "cloudflare:workers";
 
 import {
-  HELP_TEXT,
+  DEFAULT_LANG,
+  buildStartText,
+  isSupportedLang,
+  languagePickerKeyboard,
+  languagePickerPrompt,
+  t,
+} from "./i18n.js";
+import {
   ReminderParseError,
   buildReminderMessage,
   formatDt,
@@ -20,12 +27,6 @@ import {
 
 const RETRY_DELAY_MS = 5_000;
 const DUE_LIMIT = 100;
-const FALLBACK_TEXT =
-  "Не понял сообщение 🤔\n\n" +
-  "Чтобы создать напоминание, напиши, например:\n" +
-  "/add 18:30 Позвонить маме\n\n" +
-  "Все команды: /help";
-const DEL_USAGE = "Использование: /del <номер>\nНомера смотри в /list";
 
 function safeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -57,6 +58,13 @@ export class ReminderStore extends DurableObject {
     this.sql.exec(
       "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (remind_at)",
     );
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS user_settings (
+        user_id    INTEGER PRIMARY KEY,
+        lang       TEXT    NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
   }
 
   async fetch(request) {
@@ -70,6 +78,12 @@ export class ReminderStore extends DurableObject {
   }
 
   async handleUpdate(update) {
+    const callbackQuery = update?.callback_query;
+    if (callbackQuery && typeof callbackQuery === "object") {
+      await this.handleCallbackQuery(callbackQuery);
+      return;
+    }
+
     const message = update?.message;
     if (!message || typeof message !== "object") return;
 
@@ -79,13 +93,12 @@ export class ReminderStore extends DurableObject {
     if (chatId === undefined || chatId === null || !user) return;
     const userId = user.id;
 
+    const savedLang = this.getLang(userId);
+    const lang = savedLang || DEFAULT_LANG;
+
     const allowed = parseAllowedUserIds(this.env.ALLOWED_USER_IDS);
     if (allowed.size > 0 && !allowed.has(userId)) {
-      await this.reply(
-        chatId,
-        "⛔ Доступ к боту ограничен.\n" +
-          `Твой ID: ${userId} — попроси владельца добавить его в ALLOWED_USER_IDS.`,
-      );
+      await this.reply(chatId, t(lang, "accessDenied", { userId }));
       return;
     }
 
@@ -95,14 +108,25 @@ export class ReminderStore extends DurableObject {
     const command = parseCommand(message.text);
 
     if (!command) {
-      await this.reply(chatId, FALLBACK_TEXT);
+      await this.reply(chatId, t(lang, "fallback"));
       return;
     }
 
     switch (command.name) {
       case "start":
       case "help": {
-        await this.reply(chatId, `${HELP_TEXT}\n\nЧасовой пояс: ${tzText}`);
+        if (!savedLang) {
+          // Первый запуск: сначала предлагаем выбрать язык общения.
+          await this.sendLanguagePicker(chatId, null);
+          return;
+        }
+        await this.reply(chatId, buildStartText(savedLang, tzText));
+        return;
+      }
+
+      case "language":
+      case "lang": {
+        await this.sendLanguagePicker(chatId, savedLang);
         return;
       }
 
@@ -111,14 +135,12 @@ export class ReminderStore extends DurableObject {
         try {
           parsed = parseReminder(command.args, Date.now(), offsetMin);
         } catch (error) {
-          const text =
-            error instanceof ReminderParseError
-              ? error.message
-              : "Не удалось разобрать время напоминания.";
-          if (!(error instanceof ReminderParseError)) {
+          if (error instanceof ReminderParseError) {
+            await this.reply(chatId, `⚠️ ${t(lang, `errors.${error.code}`)}`);
+          } else {
             console.error("Ошибка разбора напоминания", error);
+            await this.reply(chatId, `⚠️ ${t(lang, "parseFailed")}`);
           }
-          await this.reply(chatId, `⚠️ ${text}`);
           return;
         }
 
@@ -133,9 +155,12 @@ export class ReminderStore extends DurableObject {
         );
         await this.reply(
           chatId,
-          `✅ Напоминание #${id} создано\n` +
-            `🕒 ${formatDt(parsed.remindAtMs, offsetMin)} (${tzText})\n` +
-            `📝 ${parsed.text}`,
+          t(lang, "added", {
+            id,
+            dt: formatDt(parsed.remindAtMs, offsetMin),
+            tz: tzText,
+            text: parsed.text,
+          }),
         );
         return;
       }
@@ -143,17 +168,21 @@ export class ReminderStore extends DurableObject {
       case "list": {
         const reminders = this.listForUser(chatId, userId);
         if (reminders.length === 0) {
-          await this.reply(chatId, "📭 Активных напоминаний нет.");
+          await this.reply(chatId, t(lang, "listEmpty"));
           return;
         }
-        const lines = ["📋 Твои напоминания:"];
+        const lines = [t(lang, "listHeader")];
         for (const reminder of reminders) {
           lines.push(
-            `• #${reminder.id} — ${formatDt(reminder.remindAtMs, offsetMin)} — ${reminder.text}`,
+            t(lang, "listItem", {
+              id: reminder.id,
+              dt: formatDt(reminder.remindAtMs, offsetMin),
+              text: reminder.text,
+            }),
           );
         }
         lines.push("");
-        lines.push("Удалить: /del <номер>, удалить все: /clear");
+        lines.push(t(lang, "listFooter"));
         await this.reply(chatId, lines.join("\n"));
         return;
       }
@@ -161,7 +190,7 @@ export class ReminderStore extends DurableObject {
       case "del": {
         const rawId = command.args.trim();
         if (!/^\d+$/.test(rawId)) {
-          await this.reply(chatId, DEL_USAGE);
+          await this.reply(chatId, t(lang, "delUsage"));
           return;
         }
         const reminderId = Number(rawId);
@@ -170,12 +199,9 @@ export class ReminderStore extends DurableObject {
           this.deleteForUser(reminderId, chatId, userId);
         if (deleted) {
           await this.scheduleNext();
-          await this.reply(chatId, `🗑 Напоминание #${rawId} удалено.`);
+          await this.reply(chatId, t(lang, "deleted", { id: rawId }));
         } else {
-          await this.reply(
-            chatId,
-            `❓ Напоминание #${rawId} не найдено. Проверь список: /list`,
-          );
+          await this.reply(chatId, t(lang, "notFound", { id: rawId }));
         }
         return;
       }
@@ -184,16 +210,82 @@ export class ReminderStore extends DurableObject {
         const removed = this.clearForUser(chatId, userId);
         if (removed > 0) {
           await this.scheduleNext();
-          await this.reply(chatId, `🗑 Удалено напоминаний: ${removed}.`);
+          await this.reply(chatId, t(lang, "cleared", { count: removed }));
         } else {
-          await this.reply(chatId, "📭 Активных напоминаний и так нет.");
+          await this.reply(chatId, t(lang, "clearEmpty"));
         }
         return;
       }
 
       default:
-        await this.reply(chatId, FALLBACK_TEXT);
+        await this.reply(chatId, t(lang, "fallback"));
     }
+  }
+
+  async handleCallbackQuery(callbackQuery) {
+    const user = callbackQuery.from;
+    const chatId = callbackQuery.message?.chat?.id;
+    const callbackId = callbackQuery.id;
+    if (!user || chatId === undefined || chatId === null) return;
+    const userId = user.id;
+
+    const savedLang = this.getLang(userId);
+    const lang = savedLang || DEFAULT_LANG;
+
+    const allowed = parseAllowedUserIds(this.env.ALLOWED_USER_IDS);
+    if (allowed.size > 0 && !allowed.has(userId)) {
+      await this.sendTelegram("answerCallbackQuery", {
+        callback_query_id: callbackId,
+        text: t(lang, "accessDenied", { userId }),
+        show_alert: true,
+      });
+      return;
+    }
+
+    const data = typeof callbackQuery.data === "string" ? callbackQuery.data : "";
+    const match = /^lang:([a-z]{2})$/.exec(data);
+    if (match && isSupportedLang(match[1])) {
+      const chosen = match[1];
+      this.setLang(userId, chosen);
+      await this.sendTelegram("answerCallbackQuery", {
+        callback_query_id: callbackId,
+      });
+      console.log(`Пользователь ${userId} выбрал язык: ${chosen}`);
+      const offsetHours = getOffsetHours(this.env);
+      await this.reply(chatId, buildStartText(chosen, tzLabel(offsetHours)));
+      return;
+    }
+
+    await this.sendTelegram("answerCallbackQuery", {
+      callback_query_id: callbackId,
+    });
+  }
+
+  getLang(userId) {
+    const row = this.sql
+      .exec("SELECT lang FROM user_settings WHERE user_id = ?", userId)
+      .toArray()[0];
+    if (!row) return null;
+    const lang = String(row.lang);
+    return isSupportedLang(lang) ? lang : null;
+  }
+
+  setLang(userId, lang) {
+    this.sql.exec(
+      "INSERT INTO user_settings (user_id, lang, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(user_id) DO UPDATE SET lang = excluded.lang, updated_at = excluded.updated_at",
+      userId,
+      lang,
+      Date.now(),
+    );
+  }
+
+  async sendLanguagePicker(chatId, currentLang) {
+    await this.reply(
+      chatId,
+      languagePickerPrompt(currentLang),
+      languagePickerKeyboard(currentLang),
+    );
   }
 
   async addReminder(chatId, userId, text, remindAtMs) {
@@ -316,7 +408,8 @@ export class ReminderStore extends DurableObject {
     let hasTransientError = false;
     for (const row of rows) {
       const reminder = this.rowToReminder(row);
-      const text = buildReminderMessage(reminder, offsetMin);
+      const lang = this.getLang(reminder.userId) || DEFAULT_LANG;
+      const text = buildReminderMessage(reminder, offsetMin, lang);
       const result = await this.sendTelegram("sendMessage", {
         chat_id: reminder.chatId,
         text,
@@ -384,14 +477,17 @@ export class ReminderStore extends DurableObject {
     };
   }
 
-  async sendText(chatId, text) {
+  async sendText(chatId, text, replyMarkup) {
+    const chunks = splitMessage(text);
     let sent = 0;
-    for (const chunk of splitMessage(text)) {
-      const result = await this.sendTelegram("sendMessage", {
+    for (let i = 0; i < chunks.length; i += 1) {
+      const payload = {
         chat_id: chatId,
-        text: chunk,
+        text: chunks[i],
         link_preview_options: { is_disabled: true },
-      });
+      };
+      if (replyMarkup && i === 0) payload.reply_markup = replyMarkup;
+      const result = await this.sendTelegram("sendMessage", payload);
       if (!result.ok) {
         console.error(
           `Не удалось отправить сообщение в chat=${chatId}: ${result.description}`,
@@ -403,9 +499,9 @@ export class ReminderStore extends DurableObject {
     return sent > 0;
   }
 
-  async reply(chatId, text) {
+  async reply(chatId, text, replyMarkup) {
     try {
-      await this.sendText(chatId, text);
+      await this.sendText(chatId, text, replyMarkup);
     } catch (error) {
       // Ошибка ответа не должна приводить к повторной доставке вебхука
       // и повторному созданию напоминания.
