@@ -1,0 +1,16 @@
+{
+  "name": "napomnytebebot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "tail": "wrangler tail",
+    "set-webhook": "node scripts/set-webhook.mjs",
+    "test": "node --test worker/lib.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}
