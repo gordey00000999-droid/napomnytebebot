@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  HELP_TEXT,
+  START_TEXT,
   ReminderParseError,
   buildReminderMessage,
   formatDt,
@@ -99,6 +101,26 @@ for (const raw of [
     assert.throws(() => parse(raw), ReminderParseError);
   });
 }
+
+test("приветствие /start рассказывает про основные команды", () => {
+  assert.equal(HELP_TEXT, START_TEXT);
+  const text = START_TEXT;
+  assert.ok(text.startsWith("Привет! Я бот-напоминалка"));
+  for (const snippet of [
+    "Как добавить напоминание",
+    "/add 18:30 Позвонить маме",
+    "/add +15m Проверить сборку",
+    "+1h30m",
+    "Как посмотреть напоминания",
+    "/list",
+    "Как удалить",
+    "/del 3",
+    "/clear",
+    "/help",
+  ]) {
+    assert.ok(text.includes(snippet), `нет фрагмента: ${snippet}`);
+  }
+});
 
 test("форматирование даты", () => {
   const ms = Date.UTC(2026, 11, 28, 6, 5, 0);
